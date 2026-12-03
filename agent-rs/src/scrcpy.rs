@@ -201,15 +201,27 @@ impl Session {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
+        // With video on, the server sends nothing more until the control socket is connected too:
+        // connect it before waiting for the device name (otherwise both sides wait forever).
+        let control_early = if video.is_some() {
+            let s = TcpStream::connect(("127.0.0.1", port)).await?;
+            s.set_nodelay(true)?;
+            Some(s)
+        } else {
+            None
+        };
         // The device name comes on the first socket: video, or control when video is off.
         let mut name = [0u8; 64];
-        first_sock.read_exact(&mut name).await?;
+        tokio::time::timeout(Duration::from_secs(15), first_sock.read_exact(&mut name))
+            .await
+            .map_err(|_| anyhow!("scrcpy-server did not send the device name"))??;
         let end = name.iter().position(|&b| b == 0).unwrap_or(64);
         let device_name = String::from_utf8_lossy(&name[..end]).into_owned();
-        let (video_sock, control_sock) = if video.is_some() {
-            let control_sock = TcpStream::connect(("127.0.0.1", port)).await?;
-            control_sock.set_nodelay(true)?;
-            match first_sock.read_u32().await? {
+        let (video_sock, control_sock) = if let Some(control_sock) = control_early {
+            match tokio::time::timeout(Duration::from_secs(15), first_sock.read_u32())
+                .await
+                .map_err(|_| anyhow!("scrcpy-server did not start the video stream"))??
+            {
                 0 => bail!("device disabled the video stream"),
                 1 => bail!("scrcpy-server configuration error (see log)"),
                 CODEC_ID_H264 => {}
