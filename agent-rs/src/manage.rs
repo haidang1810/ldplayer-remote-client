@@ -1,5 +1,6 @@
-// LDPlayer management commands sent by the relay on behalf of the web page: create / copy / launch
-// / quit / rename / remove instances, screenshots, installed apps, and APK installs.
+// LDPlayer management commands sent by the relay on behalf of the web page or an AI agent (MCP):
+// create / copy / launch / quit / rename / remove instances, screenshots, installed apps, APK
+// installs, raw adb / ldconsole commands and small file transfers.
 //
 // Requests: `{ type: "cmd", reqId, action, ... }` → `{ type: "result", reqId, ok: true, ... }` or
 // `{ type: "result", reqId, error }`. APK installs have no reqId: the relay polls nothing, we push
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -24,6 +25,22 @@ use crate::util::{no_window, uri_encode};
 /// Long ldconsole jobs (copying a big instance) keep running; the web page is told it is pending.
 const REPLY_WITHIN: Duration = Duration::from_secs(40);
 const THUMB_LONG_SIDE: u32 = 540;
+/// Raw adb output kept for the caller; more is read and dropped so the child never blocks.
+const ADB_STDOUT_CAP: usize = 256 * 1024;
+const ADB_BINARY_CAP: usize = 8 << 20;
+const ADB_STDERR_CAP: usize = 32 * 1024;
+const ADB_MAX_TIMEOUT: u64 = 600;
+/// Pushed / pulled files travel inside one JSON message (base64).
+const FILE_MAX_BYTES: usize = 8 << 20;
+
+/// adb subcommands refused for remote callers: they read or write files on this PC, or disturb
+/// the adb server every other feature relies on. Files go through push/pull and APK jobs instead.
+const ADB_BLOCKED: &[&str] = &[
+    "push", "pull", "sync", "install", "install-multiple", "install-multi-package", "sideload", "backup", "restore",
+    "kill-server", "start-server", "server", "nodaemon", "connect", "disconnect", "pair", "forward", "reverse", "keygen", "mdns",
+];
+/// ldconsole subcommands that take paths on this PC.
+const CONSOLE_BLOCKED: &[&str] = &["backup", "restore", "backupapp", "restoreapp", "pull", "push", "installapp"];
 
 pub fn handle(msg: Value, cfg: Config, hub: Arc<Hub>, out: mpsc::UnboundedSender<Message>) {
     let send = move |v: Value| {
@@ -59,7 +76,7 @@ pub fn handle(msg: Value, cfg: Config, hub: Arc<Hub>, out: mpsc::UnboundedSender
 
 fn short(msg: &Value) -> String {
     let mut parts = Vec::new();
-    for k in ["index", "from", "name", "package"] {
+    for k in ["index", "serial", "from", "name", "package", "args", "remote"] {
         if let Some(v) = msg.get(k) {
             parts.push(format!("{k}={v}"));
         }
@@ -128,8 +145,9 @@ async fn run(action: &str, msg: &Value, ld: &LdEnv) -> Result<Value> {
             bail!("LDPlayer chưa xoá được máy #{index}, thử lại sau")
         }
         "screenshot" => {
-            let serial = serial(ld, index_of(msg)?).await?;
-            let jpeg = screenshot(ld, &serial).await?;
+            let serial = target(ld, msg).await?.ok_or_else(|| anyhow!("thiếu index hoặc serial"))?;
+            let size = msg.get("size").and_then(Value::as_u64).map_or(THUMB_LONG_SIDE, |s| s.clamp(160, 2560) as u32);
+            let jpeg = screenshot(ld, &serial, size).await?;
             Ok(json!({ "mime": "image/jpeg", "data": base64::engine::general_purpose::STANDARD.encode(jpeg) }))
         }
         "apps" => {
@@ -171,6 +189,66 @@ async fn run(action: &str, msg: &Value, ld: &LdEnv) -> Result<Value> {
             }
             Ok(json!({}))
         }
+        "adb" => adb_command(msg, ld).await,
+        "ldconsole" => {
+            let args = string_args(msg)?;
+            if let Some(first) = args.first().filter(|a| CONSOLE_BLOCKED.contains(&a.as_str())) {
+                bail!("ldconsole {first} bị chặn (dùng đường dẫn trên PC)");
+            }
+            if args.iter().any(|a| a.starts_with("--file") || a == "--local") {
+                bail!("tham số đường dẫn trên PC bị chặn");
+            }
+            let timeout = Duration::from_secs(msg.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, ADB_MAX_TIMEOUT));
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = console(ld, &refs, timeout).await?;
+            Ok(json!({ "stdout": out }))
+        }
+        "push" => {
+            let serial = target(ld, msg).await?.ok_or_else(|| anyhow!("thiếu index hoặc serial"))?;
+            let remote = str_of(msg, "remote")?;
+            let data = base64::engine::general_purpose::STANDARD.decode(str_of(msg, "data")?.as_bytes()).context("data không phải base64")?;
+            if data.len() > FILE_MAX_BYTES {
+                bail!("file quá lớn (tối đa {} MB)", FILE_MAX_BYTES >> 20);
+            }
+            let tmp = std::env::temp_dir().join(format!("ldremote-push-{}", rand::random::<u64>()));
+            tokio::fs::write(&tmp, &data).await.context("ghi file tạm")?;
+            let r = capture(&ld.adb().await, &["-s".into(), serial, "push".into(), tmp.to_string_lossy().into_owned(), remote.to_string()], Duration::from_secs(300), ADB_STDOUT_CAP).await;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            let r = r?;
+            if r.code != Some(0) {
+                bail!("adb push: {}", String::from_utf8_lossy(&r.stderr).trim());
+            }
+            Ok(json!({ "bytes": data.len(), "stdout": String::from_utf8_lossy(&r.stdout).trim() }))
+        }
+        "pull" => {
+            let serial = target(ld, msg).await?.ok_or_else(|| anyhow!("thiếu index hoặc serial"))?;
+            let remote = str_of(msg, "remote")?;
+            // exec-out always exits 0, so a missing file would come back as cat's error text: check first.
+            let q = sh_quote(remote);
+            let check = capture(
+                &ld.adb().await,
+                &["-s".into(), serial.clone(), "shell".into(), format!("if [ -f {q} ]; then stat -c %s {q}; else echo 'không có file này (hoặc là thư mục)' >&2; exit 1; fi")],
+                Duration::from_secs(20),
+                ADB_STDOUT_CAP,
+            )
+            .await?;
+            if check.code != Some(0) {
+                bail!("{}", String::from_utf8_lossy(if check.stderr.is_empty() { &check.stdout } else { &check.stderr }).trim());
+            }
+            let size: usize = String::from_utf8_lossy(&check.stdout).trim().parse().unwrap_or(0);
+            if size > FILE_MAX_BYTES {
+                bail!("file {size} bytes, lớn hơn {} MB", FILE_MAX_BYTES >> 20);
+            }
+            // One argument: adb escapes each argument separately, which would keep our quotes literal.
+            let r = capture(&ld.adb().await, &["-s".into(), serial, "exec-out".into(), format!("cat {q}")], Duration::from_secs(120), FILE_MAX_BYTES).await?;
+            if r.truncated {
+                bail!("file lớn hơn {} MB", FILE_MAX_BYTES >> 20);
+            }
+            if r.code != Some(0) {
+                bail!("{}", String::from_utf8_lossy(if r.stderr.is_empty() { &r.stdout } else { &r.stderr }).trim());
+            }
+            Ok(json!({ "bytes": r.stdout.len(), "data": base64::engine::general_purpose::STANDARD.encode(&r.stdout) }))
+        }
         _ => bail!("agent chưa hỗ trợ lệnh \"{action}\" (hãy cập nhật ldremote.exe)"),
     }
 }
@@ -199,6 +277,118 @@ async fn adb(ld: &LdEnv, serial: &str, args: &[&str], timeout: Duration) -> Resu
     let mut full = vec!["-s", serial];
     full.extend_from_slice(args);
     ldplayer::run(&ld.adb().await, &full, timeout).await
+}
+
+/// Single-quotes a path for the device shell (adb joins shell arguments with spaces).
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn string_args(msg: &Value) -> Result<Vec<String>> {
+    let args: Vec<String> = msg
+        .get("args")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("thiếu args"))?
+        .iter()
+        .map(|v| v.as_str().map(str::to_string).ok_or_else(|| anyhow!("args phải là chuỗi")))
+        .collect::<Result<_>>()?;
+    if args.is_empty() {
+        bail!("args trống");
+    }
+    Ok(args)
+}
+
+/// The adb serial a command is for: an LDPlayer instance (`index`) or any adb device on this PC
+/// (`serial`). None when neither is given (global commands such as `devices`).
+async fn target(ld: &LdEnv, msg: &Value) -> Result<Option<String>> {
+    if let Some(i) = msg.get("index").and_then(Value::as_u64) {
+        return Ok(Some(serial(ld, i as u32).await?));
+    }
+    if let Some(s) = msg.get("serial").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let devices = ld.adb_devices().await?;
+        if !devices.iter().any(|(d, _)| d == s) {
+            bail!("không có thiết bị adb \"{s}\" trên PC này");
+        }
+        return Ok(Some(s.to_string()));
+    }
+    Ok(None)
+}
+
+/// Any adb command against one device: `{ args: ["shell", "ls"], index | serial, timeout?, binary? }`.
+async fn adb_command(msg: &Value, ld: &LdEnv) -> Result<Value> {
+    let args = string_args(msg)?;
+    let first = args[0].as_str();
+    if first.starts_with('-') {
+        bail!("không dùng tuỳ chọn toàn cục của adb (thiết bị chọn bằng index/serial)");
+    }
+    if ADB_BLOCKED.contains(&first) {
+        bail!("adb {first} bị chặn: dùng push_file / pull_file / install_apk thay thế");
+    }
+    let timeout = Duration::from_secs(msg.get("timeout").and_then(Value::as_u64).unwrap_or(30).clamp(1, ADB_MAX_TIMEOUT));
+    let binary = msg.get("binary").and_then(Value::as_bool).unwrap_or(false);
+    let mut full = Vec::new();
+    if let Some(serial) = target(ld, msg).await? {
+        full.extend(["-s".to_string(), serial]);
+    }
+    full.extend(args);
+    let r = capture(&ld.adb().await, &full, timeout, if binary { ADB_BINARY_CAP } else { ADB_STDOUT_CAP }).await?;
+    let mut v = json!({
+        "exit_code": r.code,
+        "stderr": String::from_utf8_lossy(&r.stderr),
+        "timed_out": r.timed_out,
+        "truncated": r.truncated,
+    });
+    if binary {
+        v["stdout_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(&r.stdout));
+    } else {
+        v["stdout"] = json!(String::from_utf8_lossy(&r.stdout));
+    }
+    Ok(v)
+}
+
+struct Captured {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+    truncated: bool,
+}
+
+/// Keeps the first `cap` bytes and drains the rest.
+async fn read_capped(mut r: impl AsyncRead + Unpin, cap: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut truncated = false;
+    while let Ok(n) = r.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        let room = cap.saturating_sub(kept.len());
+        kept.extend_from_slice(&buf[..n.min(room)]);
+        truncated |= n > room;
+    }
+    (kept, truncated)
+}
+
+/// Runs a program, killing it at `timeout` but keeping what it printed until then (`logcat`,
+/// `top`, … never exit on their own).
+async fn capture(exe: &Path, args: &[String], timeout: Duration, cap: usize) -> Result<Captured> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    no_window(&mut cmd);
+    let mut child = cmd.spawn().with_context(|| format!("chạy {}", exe.display()))?;
+    let out = tokio::spawn(read_capped(child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?, cap));
+    let err = tokio::spawn(read_capped(child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?, ADB_STDERR_CAP));
+    let (code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => (status?.code(), false),
+        Err(_) => {
+            let _ = child.kill().await;
+            (None, true)
+        }
+    };
+    let (stdout, truncated) = out.await?;
+    let (stderr, _) = err.await?;
+    Ok(Captured { code, stdout, stderr, timed_out, truncated })
 }
 
 async fn instance(ld: &LdEnv, index: u32) -> Result<ldplayer::Instance> {
@@ -299,8 +489,9 @@ async fn adb_bytes(ld: &LdEnv, serial: &str, args: &[&str], timeout: Duration) -
     Ok(out.stdout)
 }
 
-/// Raw `screencap` (no PNG encoding on the Android side), scaled down to a JPEG thumbnail.
-async fn screenshot(ld: &LdEnv, serial: &str) -> Result<Vec<u8>> {
+/// Raw `screencap` (no PNG encoding on the Android side), scaled down to a JPEG whose long side
+/// is at most `long_side`.
+async fn screenshot(ld: &LdEnv, serial: &str, long_side: u32) -> Result<Vec<u8>> {
     let raw = adb_bytes(ld, serial, &["exec-out", "screencap"], Duration::from_secs(10)).await?;
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         if raw.len() < 12 {
@@ -315,12 +506,12 @@ async fn screenshot(ld: &LdEnv, serial: &str) -> Result<Vec<u8>> {
         // Header is 12 bytes (Android ≤ 8) or 16 (with a colour space field).
         let header = raw.len() - pixels;
         let img = image::RgbaImage::from_raw(w, h, raw[header..].to_vec()).ok_or_else(|| anyhow!("bad image"))?;
-        let scale = (THUMB_LONG_SIDE as f64 / w.max(h) as f64).min(1.0);
+        let scale = (long_side as f64 / w.max(h) as f64).min(1.0);
         let (tw, th) = (((w as f64 * scale) as u32).max(1), ((h as f64 * scale) as u32).max(1));
         let small = image::imageops::thumbnail(&img, tw, th);
         let rgb = image::DynamicImage::ImageRgba8(small).to_rgb8();
         let mut jpeg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75).encode_image(&rgb)?;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, if long_side > THUMB_LONG_SIDE { 85 } else { 75 }).encode_image(&rgb)?;
         Ok(jpeg)
     })
     .await?

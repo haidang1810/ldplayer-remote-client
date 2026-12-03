@@ -8,6 +8,7 @@ mod hub;
 mod ldplayer;
 mod manage;
 mod pacer;
+mod popups;
 mod relay;
 mod rtc;
 mod scrcpy;
@@ -80,6 +81,7 @@ fn main() {
         })
     };
     rt.spawn(relay::run(shared.clone(), hub.clone()));
+    popups::spawn(shared.clone());
 
     let _ = std::fs::write(settings_url_file(), &settings.url);
     if autostart_enabled() {

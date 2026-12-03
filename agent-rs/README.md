@@ -16,6 +16,10 @@ Mở lại `ldremote.exe` khi agent đang chạy, hoặc bấm vào biểu tư�
 
 Trang web gửi lệnh qua relay, agent chạy bằng `ldconsole.exe` / `adb.exe` của LDPlayer: tạo máy mới hoặc nhân bản, bật / tắt / khởi động lại, đổi tên, xoá, chụp màn hình, cài APK, mở / dừng / gỡ ứng dụng. Agent tự bật *ADB debugging* cho máy mới tạo và cho máy được bật từ web (máy LDPlayer mới mặc định tắt ADB, khi đó web không xem được). Nhân bản máy lớn có thể mất vài phút: web nhận "đang xử lý" và máy mới hiện ra khi xong.
 
+AI agent (MCP trên relay, xem README của server) dùng thêm các lệnh: `adb` (lệnh adb bất kỳ cho một máy, giữ tối đa 256 KB đầu ra hoặc 8 MB nhị phân, dừng ở timeout và trả phần đã in), `ldconsole`, `push` / `pull` (file ≤ 8 MB trong tin nhắn JSON) và `screenshot` với kích thước tuỳ chọn. Agent từ chối các lệnh adb / ldconsole đọc hoặc ghi file trên PC (`push`, `pull`, `install`, `backup`, `--file`, …) hoặc đụng tới adb server (`kill-server`, `connect`, `forward`, …).
+
+**Quảng cáo của LDPlayer:** LDPlayer tự mở các cửa sổ quảng cáo dạng trình duyệt cạnh máy ảo (banner `LDLDBroadScreenWndIE`, quảng cáo toàn màn hình, popup giới thiệu). Đó là cửa sổ Windows riêng nên thao tác trên web (chỉ tới Android) không đóng được. Agent quét mỗi 2 giây và đóng các cửa sổ có nhúng trình duyệt thuộc tiến trình LDPlayer (không đụng tới cửa sổ cài đặt, phím, ghi thao tác…), ghi `popups: closed …` vào log; cửa sổ LDPlayer lạ khác chỉ được ghi `popups: … left open` để nhận diện sau. Tắt bằng `"close_ld_popups": false` trong `config.json`.
+
 Chạy thêm một agent để thử (cùng lúc với agent chính) bằng thư mục cấu hình riêng: `LDR_CONFIG_DIR=<thư mục> ldremote.exe`.
 
 ## Nguồn hình
@@ -57,7 +61,8 @@ File ra ở `target/release/ldremote.exe`.
 | `gpu.rs` | chế độ GPU: WGC → cắt + đổi NV12 bằng D3D11 video processor → H.264 phần cứng (Media Foundation), bitrate và keyframe điều khiển được |
 | `scrcpy.rs` | client scrcpy 4.1 (push jar, adb forward, đọc luồng video/điều khiển; hoặc chỉ điều khiển) |
 | `pacer.rs` | phát lại thao tác chạm đúng nhịp thời gian gốc |
-| `manage.rs` | lệnh từ web: tạo / nhân bản / bật / tắt / đổi tên / xoá máy (`ldconsole`), ảnh chụp màn hình (`screencap` thô → JPEG nhỏ), danh sách / mở / dừng / gỡ ứng dụng, cài APK (tải từ relay qua `/agent/file`, bật máy nếu đang tắt, `adb install -r`) |
+| `popups.rs` | tự đóng cửa sổ quảng cáo của LDPlayer (cửa sổ có nhúng trình duyệt của tiến trình dnplayer) |
+| `manage.rs` | lệnh từ web / MCP: adb, ldconsole, push / pull file, tạo / nhân bản / bật / tắt / đổi tên / xoá máy (`ldconsole`), ảnh chụp màn hình (`screencap` thô → JPEG nhỏ), danh sách / mở / dừng / gỡ ứng dụng, cài APK (tải từ relay qua `/agent/file`, bật máy nếu đang tắt, `adb install -r`) |
 | `ldplayer.rs` | tìm LDPlayer, `ldconsole list2`, `adb devices` |
 | `settings.rs` | trang cài đặt trên 127.0.0.1 |
 | `main.rs` | khay hệ thống, chạy cùng Windows, một instance duy nhất |

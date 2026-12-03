@@ -28,6 +28,8 @@ pub struct Config {
     pub video_source: String,
     /// GPU mode: upper bound for the adaptive bit rate.
     pub gpu_max_bit_rate: u32,
+    /// Close LDPlayer's own ad popups (browser windows next to the instances) automatically.
+    pub close_ld_popups: bool,
 }
 
 impl Default for Config {
@@ -44,6 +46,7 @@ impl Default for Config {
             max_buffered_kb: 256,
             video_source: "auto".into(),
             gpu_max_bit_rate: 20_000_000,
+            close_ld_popups: true,
         }
     }
 }
