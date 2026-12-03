@@ -125,8 +125,12 @@ pub fn stun_servers(ice_browser: &serde_json::Value) -> Vec<String> {
 pub fn start(stun: Vec<String>, max_bps: u64, events: impl Fn(RtcEvent) + Send + Sync + 'static) -> RtcPeer {
     let (tx, rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
-        if let Err(e) = run(stun, max_bps, rx, &events).await {
-            events(RtcEvent::Failed(format!("{e:#}")));
+        use futures_util::FutureExt;
+        // A bug in one peer must not take the agent down: report it and let the viewer fall back.
+        match std::panic::AssertUnwindSafe(run(stun, max_bps, rx, &events)).catch_unwind().await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => events(RtcEvent::Failed(format!("{e:#}"))),
+            Err(_) => events(RtcEvent::Failed("internal error (panic, see agent-crash.log)".into())),
         }
     });
     RtcPeer { tx, task }

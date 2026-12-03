@@ -41,4 +41,5 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# unwind (the default): a panic in one task (a viewer's WebRTC peer, a stream) ends that task only,
+# and the panic hook in main.rs logs it. With abort the whole agent vanished without a trace.

@@ -58,6 +58,7 @@ fn main() {
         windows_sys::Win32::Media::timeBeginPeriod(1);
     }
     let _log_guard = init_logging();
+    install_panic_hook();
     let _ = rustls::crypto::ring::default_provider().install_default();
     tracing::info!("LD Remote {} starting", env!("CARGO_PKG_VERSION"));
 
@@ -231,6 +232,24 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
         registry.init();
     }
     Some(guard)
+}
+
+/// Logs every panic with its location, and appends it to logs/agent-crash.log right away (the async
+/// log writer may not get to flush if the process is going down).
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let line = format!("panic in thread {thread} (unix time {secs}): {info}");
+        tracing::error!("{line}");
+        let path = util::local_dir().join("logs").join("agent-crash.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}\n{}", std::backtrace::Backtrace::force_capture());
+        }
+        default(info);
+    }));
 }
 
 fn single_instance() -> bool {
