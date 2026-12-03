@@ -139,6 +139,12 @@ fn primary_ip() -> Option<IpAddr> {
     Some(s.local_addr().ok()?.ip())
 }
 
+/// WSAECONNRESET / WSAENETRESET on a UDP socket: an ICMP error for a previous datagram, not a
+/// broken socket.
+fn is_icmp_reset(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) || matches!(e.raw_os_error(), Some(10054) | Some(10052))
+}
+
 /// One STUN binding request (RFC 5389) from `socket`; returns our public address.
 async fn stun_binding(socket: &UdpSocket, server: &str) -> Result<SocketAddr> {
     let addr = tokio::net::lookup_host(server).await?.find(SocketAddr::is_ipv4).ok_or_else(|| anyhow!("no IPv4 for {server}"))?;
@@ -150,7 +156,12 @@ async fn stun_binding(socket: &UdpSocket, server: &str) -> Result<SocketAddr> {
         socket.send_to(&req, addr).await?;
         let wait = Duration::from_millis(300 * (attempt + 1));
         let deadline = tokio::time::Instant::now() + wait;
-        while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
+        while let Ok(r) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
+            let (n, from) = match r {
+                Ok(x) => x,
+                Err(e) if is_icmp_reset(&e) => continue,
+                Err(_) => break,
+            };
             if from != addr || n < 20 || buf[0..2] != [0x01, 0x01] || buf[8..20] != txid {
                 continue;
             }
@@ -257,7 +268,14 @@ async fn run(stun: Vec<String>, max_bps: u64, mut rx: mpsc::UnboundedReceiver<Rt
         let wait = tokio::time::Instant::from_std(deadline.max(Instant::now()));
         tokio::select! {
             r = socket.recv_from(&mut buf) => {
-                let (n, source) = r?;
+                let (n, source) = match r {
+                    Ok(x) => x,
+                    // Windows reports an ICMP "port unreachable" for an earlier send (e.g. to our own
+                    // public address when the router does not hairpin) as WSAECONNRESET on the next
+                    // receive. Only that candidate pair failed: keep going so ICE tries the others.
+                    Err(e) if is_icmp_reset(&e) => continue,
+                    Err(e) => return Err(e.into()),
+                };
                 if let Ok(contents) = buf[..n].try_into() {
                     let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination: local, contents });
                     if rtc.accepts(&input) {
