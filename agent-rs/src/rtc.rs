@@ -232,8 +232,12 @@ async fn run(stun: Vec<String>, max_bps: u64, mut rx: mpsc::UnboundedReceiver<Rt
 
     let mut connected = false;
     let mut buf = vec![0u8; 2000];
-    let mut last_pts: Option<u64> = None;
-    let mut rtp_time: u64 = rand::random::<u32>() as u64;
+    // RTP time follows the wall clock at send time, not the source PTS: the source can switch
+    // (GPU capture <-> scrcpy stand-in) and each has its own clock, which made the browser's
+    // jitter buffer grow to hundreds of ms after a switch.
+    let rtp_base: u64 = rand::random::<u32>() as u64;
+    let rtp_start = Instant::now();
+    let mut rtp_time: u64 = rtp_base;
     let mut last_estimate_log = Instant::now();
     let mut video_pt = None;
 
@@ -321,12 +325,8 @@ async fn run(stun: Vec<String>, max_bps: u64, mut rx: mpsc::UnboundedReceiver<Rt
                     if !connected {
                         continue;
                     }
-                    // scrcpy restarts PTS when capture resets; RTP time must keep moving forward.
-                    if let Some(prev) = last_pts {
-                        let delta = pts.wrapping_sub(prev);
-                        rtp_time += if pts > prev && delta < 1_000_000 { delta * 9 / 100 } else { 1500 };
-                    }
-                    last_pts = Some(pts);
+                    let _ = pts;
+                    rtp_time = (rtp_base + rtp_start.elapsed().as_micros() as u64 * 9 / 100).max(rtp_time + 1);
                     if let Some(writer) = rtc.writer(mid) {
                         if video_pt.is_none() {
                             // scrcpy sends constrained-baseline H.264 in FU-A packets: needs

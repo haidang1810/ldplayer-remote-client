@@ -33,6 +33,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum GpuEvent {
     Size { width: u32, height: u32 },
     Packet { key: bool, pts_us: u64, data: Bytes },
+    /// No new frame from the window for STALL_AFTER: it is not being drawn (screen off, lid closed,
+    /// RDP minimized) or the screen is simply still. The hub then shows scrcpy video meanwhile.
+    Stalled,
+    /// The window draws again (a few fresh frames after a stall); a key frame follows.
+    Resumed,
     Closed(Option<String>),
 }
 
@@ -156,6 +161,14 @@ fn render_child(top: HWND) -> Option<HWND> {
         let _ = EnumChildWindows(Some(top), Some(find), LPARAM(&mut found as *mut isize as isize));
     }
     (found != 0).then(|| HWND(found as *mut _))
+}
+
+/// No captured frame for this long: report a stall so the hub can switch to scrcpy video.
+const STALL_AFTER: Duration = Duration::from_secs(3);
+
+/// A stall counts once a frame was seen, or when none came at all within STALL_AFTER of starting.
+fn have_frame_or_started(have_frame: bool, start: Instant) -> bool {
+    have_frame || start.elapsed() > STALL_AFTER
 }
 
 /// No captured frame for this long while streaming: nudge the LDPlayer window.
@@ -611,6 +624,8 @@ fn run_inner(opts: &GpuOpts, events: &mpsc::UnboundedSender<GpuEvent>, ctl: &std
     let mut last_fresh = Instant::now();
     let mut last_nudge = Instant::now();
     let mut nudges = 0u32;
+    let mut stalled = false;
+    let mut fresh_since_stall = 0u32;
 
     let exit = loop {
         if stop.load(Ordering::SeqCst) {
@@ -663,7 +678,21 @@ fn run_inner(opts: &GpuOpts, events: &mpsc::UnboundedSender<GpuEvent>, ctl: &std
         have_frame |= fresh;
         if fresh {
             last_fresh = Instant::now();
-        } else if last_fresh.elapsed() > STALE_AFTER && last_nudge.elapsed() > STALE_AFTER {
+            if stalled {
+                fresh_since_stall += 1;
+                if fresh_since_stall >= 3 {
+                    stalled = false;
+                    key_pending = true;
+                    tracing::info!("gpu: LDPlayer window draws again");
+                    let _ = events.send(GpuEvent::Resumed);
+                }
+            }
+        } else if !stalled && have_frame_or_started(have_frame, start) && last_fresh.elapsed() > STALL_AFTER {
+            stalled = true;
+            fresh_since_stall = 0;
+            let _ = events.send(GpuEvent::Stalled);
+        }
+        if !fresh && last_fresh.elapsed() > STALE_AFTER && last_nudge.elapsed() > STALE_AFTER {
             // LDPlayer started in the background can keep showing its boot splash (or the last
             // frame) until its window is clicked, although Android runs fine behind it.
             last_nudge = Instant::now();

@@ -335,6 +335,8 @@ fn gpu_test() {
                     src.send(gpu::GpuCtl::Bitrate(2_000_000));
                 }
             }
+            Ok(gpu::GpuEvent::Stalled) => println!("stalled (no new frame)"),
+            Ok(gpu::GpuEvent::Resumed) => println!("resumed"),
             Ok(gpu::GpuEvent::Closed(e)) => {
                 println!("closed: {e:?}");
                 break;

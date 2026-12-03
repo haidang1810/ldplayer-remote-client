@@ -30,6 +30,8 @@ const TIMED_TOUCH_SIZE: usize = 41;
 const IDLE_STOP: Duration = Duration::from_secs(10);
 /// RESET_VIDEO restarts capture + encoder and yields a large key frame; rate-limit it hard.
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(1500);
+/// After switching back to GPU video, wait this long before starting the stand-in again.
+const AUX_RESTART_AFTER: Duration = Duration::from_secs(5);
 /// The encoder emits a key frame every 3 s; only ask for a reset if none came for this long.
 const KEYFRAME_STALE: Duration = Duration::from_secs(4);
 /// A frame unacked for longer than the base RTT plus this budget means data is queueing: drop.
@@ -172,6 +174,16 @@ struct Stream {
     gpu_failed: bool,
     /// Android display size, oriented like the video (GPU mode: touches are rescaled to it).
     display: Option<(u32, u32)>,
+    /// GPU mode, while the LDPlayer window is not being drawn: a second scrcpy session that sends
+    /// the emulator's own video, so viewers keep seeing the screen. Dropped when the window draws.
+    aux: Option<Session>,
+    aux_gen: u64,
+    aux_starting: bool,
+    aux_stopped_at: Option<Instant>,
+    /// The GPU capture reports a stall (window not drawn).
+    gpu_stalled: bool,
+    /// Video size of the GPU capture (restored when switching back from the aux video).
+    gpu_size: Option<(u32, u32)>,
     bitrate: u32,
     ws_cap: u32,
     ws_congested_at: Option<Instant>,
@@ -186,6 +198,9 @@ struct Started {
 
 enum Internal {
     Started(u64, anyhow::Result<Started>),
+    /// (aux generation, result) of the stand-in scrcpy video session.
+    AuxStarted(u64, anyhow::Result<Session>),
+    AuxEvent(u64, Event),
     Event(u64, Event),
     Gpu(u64, GpuEvent),
     /// (viewer id, that viewer's rtc generation, event)
@@ -207,6 +222,10 @@ impl Stream {
                 _ = tick.tick() => {
                     self.check_rtc_timeouts();
                     self.adapt_bitrate();
+                    // A stall reported during the post-switch cooldown: start the stand-in now.
+                    if self.gpu_stalled && self.aux.is_none() {
+                        self.start_aux();
+                    }
                 }
                 cmd = cmds.recv() => match cmd {
                     Some(Cmd::Add(conn)) => self.add_viewer(conn, &itx),
@@ -350,12 +369,75 @@ impl Stream {
         });
     }
 
+    /// Every viewer waits for the next key frame (the video source is changing).
+    fn require_key_frame(&mut self) {
+        for v in self.viewers.values_mut() {
+            v.need_key = true;
+            v.rtc_need_key = true;
+        }
+    }
+
+    /// GPU capture stalled: start scrcpy video from the emulator itself until the window draws.
+    fn start_aux(&mut self) {
+        if self.aux.is_some() || self.aux_starting || self.viewers.is_empty() || self.state != State::Running {
+            return;
+        }
+        // Don't flap: a still screen also looks like a stall; give the GPU a moment after a switch back.
+        if self.aux_stopped_at.is_some_and(|t| t.elapsed() < AUX_RESTART_AFTER) {
+            return;
+        }
+        let Some(itx) = self.itx.clone() else { return };
+        self.log("LDPlayer window is not being drawn: showing scrcpy video until it is");
+        self.aux_starting = true;
+        self.aux_gen += 1;
+        let gen = self.aux_gen;
+        let hub = self.hub.clone();
+        let serial = self.serial.clone();
+        tokio::spawn(async move {
+            let (etx, mut erx) = mpsc::unbounded_channel::<Event>();
+            let adb = hub.ld.adb().await;
+            let result = Session::start(&adb, &serial, &hub.jar, Some(&hub.video), etx).await.map(|(s, _)| s);
+            let ok = result.is_ok();
+            let _ = itx.send(Internal::AuxStarted(gen, result));
+            if ok {
+                while let Some(ev) = erx.recv().await {
+                    if itx.send(Internal::AuxEvent(gen, ev)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    fn stop_aux(&mut self, why: &str) {
+        self.aux_starting = false;
+        self.aux_gen += 1; // ignore whatever it still reports
+        if self.aux.take().is_none() {
+            return;
+        }
+        self.aux_stopped_at = Some(Instant::now());
+        self.log(why);
+        // Back to the GPU picture: its size, its own SPS/PPS, and a fresh key frame.
+        self.config = None;
+        if let Some((width, height)) = self.gpu_size {
+            self.on_internal(Internal::Event(self.generation, Event::Size { width, height }));
+        }
+        self.require_key_frame();
+        self.last_keyframe_request = None;
+        self.request_keyframe("back to gpu");
+    }
+
     fn stop_session(&mut self) {
         if let Some(src) = self.gpu.take() {
             // Joins the capture thread; keep that off the async workers.
             tokio::task::spawn_blocking(move || drop(src));
         }
         self.display = None;
+        self.aux = None;
+        self.aux_starting = false;
+        self.aux_gen += 1;
+        self.gpu_stalled = false;
+        self.gpu_size = None;
         self.session = None;
         *self.control.lock().unwrap() = None;
         self.state = State::Idle;
@@ -399,10 +481,53 @@ impl Stream {
             }
             Internal::Event(_, Event::Packet { config, key, pts, data }) => self.on_packet(config, key, pts, data),
             Internal::Gpu(_, GpuEvent::Size { width, height }) => {
-                // Same as a scrcpy session packet: viewers learn the (new) size.
+                self.gpu_size = Some((width, height));
+                if self.aux.is_none() {
+                    // Same as a scrcpy session packet: viewers learn the (new) size.
+                    self.on_internal(Internal::Event(self.generation, Event::Size { width, height }));
+                }
+            }
+            // While the stand-in video runs, the GPU only repeats its last (stale) frame.
+            Internal::Gpu(_, GpuEvent::Packet { .. }) if self.aux.is_some() => {}
+            Internal::Gpu(_, GpuEvent::Packet { key, pts_us, data }) => self.on_packet(false, key, pts_us, data),
+            Internal::Gpu(_, GpuEvent::Stalled) => {
+                self.gpu_stalled = true;
+                self.start_aux();
+            }
+            Internal::Gpu(_, GpuEvent::Resumed) => {
+                self.gpu_stalled = false;
+                self.stop_aux("LDPlayer window draws again, back to GPU video");
+            }
+            Internal::AuxStarted(g, _) | Internal::AuxEvent(g, _) if g != self.aux_gen => {}
+            Internal::AuxStarted(_, result) => {
+                self.aux_starting = false;
+                match result {
+                    Ok(session) if self.gpu_stalled && self.gpu.is_some() => {
+                        self.aux = Some(session);
+                        self.config = None;
+                        self.require_key_frame();
+                    }
+                    Ok(_) => {} // the window came back meanwhile: drop it
+                    Err(e) => {
+                        self.log(format!("stand-in scrcpy video failed: {e:#}"));
+                        self.aux_stopped_at = Some(Instant::now());
+                    }
+                }
+            }
+            Internal::AuxEvent(_, Event::Size { width, height }) => {
                 self.on_internal(Internal::Event(self.generation, Event::Size { width, height }));
             }
-            Internal::Gpu(_, GpuEvent::Packet { key, pts_us, data }) => self.on_packet(false, key, pts_us, data),
+            Internal::AuxEvent(_, Event::Packet { config, key, pts, data }) => {
+                if self.aux.is_some() {
+                    self.on_packet(config, key, pts, data);
+                }
+            }
+            Internal::AuxEvent(_, Event::Clipboard(_)) => {}
+            Internal::AuxEvent(_, Event::Closed(err)) => {
+                if self.aux.is_some() {
+                    self.stop_aux(&format!("stand-in scrcpy video ended ({})", err.unwrap_or_default()));
+                }
+            }
             Internal::Gpu(_, GpuEvent::Closed(err)) => {
                 if let Some(e) = err {
                     // Capture or encoder failed: carry on with the emulator's own encoder.
@@ -436,6 +561,15 @@ impl Stream {
     }
 
     fn request_keyframe(&mut self, reason: &str) {
+        if let Some(aux) = &self.aux {
+            if self.last_keyframe_request.is_some_and(|t| t.elapsed() < KEYFRAME_REQUEST_COOLDOWN) {
+                return;
+            }
+            self.last_keyframe_request = Some(Instant::now());
+            tracing::debug!("[{}] stand-in key frame ({reason})", self.serial);
+            let _ = aux.control_sender().send(vec![control::RESET_VIDEO]);
+            return;
+        }
         if let Some(src) = &self.gpu {
             if self.last_keyframe_request.is_some_and(|t| t.elapsed() < GPU_KEYFRAME_COOLDOWN) {
                 return;
@@ -838,6 +972,12 @@ impl Hub {
             gpu: None,
             gpu_failed: false,
             display: None,
+            aux: None,
+            aux_gen: 0,
+            aux_starting: false,
+            aux_stopped_at: None,
+            gpu_stalled: false,
+            gpu_size: None,
             bitrate: GPU_START_BITRATE.min(self.gpu_max_bitrate),
             ws_cap: GPU_START_BITRATE.min(self.gpu_max_bitrate),
             ws_congested_at: None,
