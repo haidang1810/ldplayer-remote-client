@@ -190,6 +190,7 @@ async fn run(action: &str, msg: &Value, ld: &LdEnv) -> Result<Value> {
             Ok(json!({}))
         }
         "adb" => adb_command(msg, ld).await,
+        "log" => read_log(msg).await,
         "ldconsole" => {
             let args = string_args(msg)?;
             if let Some(first) = args.first().filter(|a| CONSOLE_BLOCKED.contains(&a.as_str())) {
@@ -277,6 +278,38 @@ async fn adb(ld: &LdEnv, serial: &str, args: &[&str], timeout: Duration) -> Resu
     let mut full = vec!["-s", serial];
     full.extend_from_slice(args);
     ldplayer::run(&ld.adb().await, &full, timeout).await
+}
+
+/// The agent's own log (for remote diagnosis): the last \`lines\` lines of the newest file, or of
+/// \`file\` (one of the listed daily files), keeping only lines containing \`grep\` if given.
+async fn read_log(msg: &Value) -> Result<Value> {
+    let dir = crate::util::local_dir().join("logs");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .context("đọc thư mục log")?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("agent") && n.ends_with(".log"))
+        .collect();
+    files.sort_unstable_by(|a, b| b.cmp(a)); // agent.YYYY-MM-DD.log: newest first
+    let name = match msg.get("file").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        Some(f) if files.iter().any(|n| n == f) => f.to_string(),
+        Some(f) => bail!("không có file log \"{f}\""),
+        None => files.first().cloned().ok_or_else(|| anyhow!("chưa có file log"))?,
+    };
+    let lines = msg.get("lines").and_then(Value::as_u64).unwrap_or(200).clamp(1, 5000) as usize;
+    let grep = msg.get("grep").and_then(Value::as_str).map(str::to_lowercase).filter(|g| !g.is_empty());
+    let text = tokio::fs::read(dir.join(&name)).await.context("đọc file log")?;
+    let text = String::from_utf8_lossy(&text);
+    let matching: Vec<&str> = text.lines().filter(|l| grep.as_ref().is_none_or(|g| l.to_lowercase().contains(g))).collect();
+    let total = matching.len();
+    let mut out = matching[total.saturating_sub(lines)..].join("\n");
+    let mut truncated = total > lines;
+    if out.len() > ADB_STDOUT_CAP {
+        let cut = out.len() - ADB_STDOUT_CAP;
+        let start = (cut..out.len()).find(|&i| out.is_char_boundary(i)).unwrap_or(out.len());
+        out = out[start..].to_string();
+        truncated = true;
+    }
+    Ok(json!({ "file": name, "files": files, "matching_lines": total, "truncated": truncated, "text": out }))
 }
 
 /// Single-quotes a path for the device shell (adb joins shell arguments with spaces).
