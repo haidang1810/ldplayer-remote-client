@@ -81,7 +81,7 @@ pub fn start(opts: GpuOpts, events: mpsc::UnboundedSender<GpuEvent>) -> GpuSourc
         .name("gpu-capture".into())
         .spawn(move || {
             let top = HWND(opts.top as *mut _);
-            let render = HWND(opts.render as *mut _);
+            let render = render_child(top).unwrap_or(HWND(opts.render as *mut _));
             let restored = prepare_window(top);
             // A small window means a small, blurry stream: grow it to the Android resolution.
             let mut original = enlarge_window(top, render, opts.display);
@@ -135,6 +135,42 @@ fn prepare_window(top: HWND) -> bool {
             std::thread::sleep(Duration::from_millis(300));
         }
         restored
+    }
+}
+
+/// The current Android render child (class RenderWindow) of an LDPlayer window.
+fn render_child(top: HWND) -> Option<HWND> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::LPARAM;
+    unsafe extern "system" fn find(hwnd: HWND, out: LPARAM) -> BOOL {
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == "RenderWindow" {
+            unsafe { *(out.0 as *mut isize) = hwnd.0 as isize };
+            return false.into();
+        }
+        true.into()
+    }
+    let mut found: isize = 0;
+    unsafe {
+        let _ = EnumChildWindows(Some(top), Some(find), LPARAM(&mut found as *mut isize as isize));
+    }
+    (found != 0).then(|| HWND(found as *mut _))
+}
+
+/// No captured frame for this long while streaming: nudge the LDPlayer window.
+const STALE_AFTER: Duration = Duration::from_secs(2);
+
+/// What a click on the window does for LDPlayer, without clicking into Android or taking the
+/// keyboard focus: repaint the window and tell it it is active.
+fn wake_window(top: HWND, render: HWND) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW};
+    unsafe {
+        let _ = PostMessageW(Some(top), WM_NCACTIVATE, WPARAM(1), LPARAM(0));
+        let _ = PostMessageW(Some(top), WM_ACTIVATE, WPARAM(WA_ACTIVE as usize), LPARAM(0));
+        let _ = RedrawWindow(Some(top), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        let _ = RedrawWindow(Some(render), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 }
 
@@ -439,7 +475,8 @@ fn run(opts: &GpuOpts, events: &mpsc::UnboundedSender<GpuEvent>, ctl: &std::sync
 
 fn run_inner(opts: &GpuOpts, events: &mpsc::UnboundedSender<GpuEvent>, ctl: &std::sync::mpsc::Receiver<GpuCtl>, stop: &AtomicBool) -> Result<Exit> {
     let top = HWND(opts.top as *mut _);
-    let render = HWND(opts.render as *mut _);
+    // LDPlayer may replace its render child (boot splash → Android): look it up on every start.
+    let render = render_child(top).unwrap_or(HWND(opts.render as *mut _));
     let fps = opts.max_fps.clamp(10, 120);
 
     // D3D11 device usable by the video processor and Media Foundation, shared with the WGC callback.
@@ -571,6 +608,9 @@ fn run_inner(opts: &GpuOpts, events: &mpsc::UnboundedSender<GpuEvent>, ctl: &std
     let mut next_view = 0usize;
     let mut frames_out = 0u64;
     let mut last_stats = Instant::now();
+    let mut last_fresh = Instant::now();
+    let mut last_nudge = Instant::now();
+    let mut nudges = 0u32;
 
     let exit = loop {
         if stop.load(Ordering::SeqCst) {
@@ -621,6 +661,18 @@ fn run_inner(opts: &GpuOpts, events: &mpsc::UnboundedSender<GpuEvent>, ctl: &std
             break Exit::Resized;
         }
         have_frame |= fresh;
+        if fresh {
+            last_fresh = Instant::now();
+        } else if last_fresh.elapsed() > STALE_AFTER && last_nudge.elapsed() > STALE_AFTER {
+            // LDPlayer started in the background can keep showing its boot splash (or the last
+            // frame) until its window is clicked, although Android runs fine behind it.
+            last_nudge = Instant::now();
+            nudges += 1;
+            if nudges <= 3 || nudges % 30 == 0 {
+                tracing::info!("gpu: no new frame for {:.0} s, asking LDPlayer to repaint (#{nudges})", last_fresh.elapsed().as_secs_f64());
+            }
+            wake_window(top, render);
+        }
         // A static screen yields no frames; repeat the last one (a few hundred bytes once encoded)
         // so a key frame request is always served and the browser's freeze detector (500 ms)
         // never mistakes a still screen for a stalled stream.
