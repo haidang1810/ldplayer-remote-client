@@ -3,23 +3,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
-#[cfg(windows)]
 mod gpu;
-#[cfg(not(windows))]
-#[path = "gpu_stub.rs"]
-mod gpu;
-#[cfg(not(windows))]
-mod headless;
 mod hub;
-#[cfg(windows)]
-mod ldplayer;
-// Linux: redroid containers (Docker) behind the same interface as LDPlayer.
-#[cfg(not(windows))]
-#[path = "redroid.rs"]
 mod ldplayer;
 mod manage;
 mod pacer;
-#[cfg(windows)]
 mod popups;
 mod relay;
 mod rtc;
@@ -27,42 +15,25 @@ mod scrcpy;
 mod settings;
 mod util;
 
-#[cfg(windows)]
 use std::sync::Arc;
-#[cfg(windows)]
 use std::time::{Duration, Instant};
-#[cfg(windows)]
 use tao::event::{Event, StartCause};
-#[cfg(windows)]
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-#[cfg(windows)]
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-#[cfg(windows)]
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-#[cfg(windows)]
 use config::{Config, Shared, Status};
 
-#[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-#[cfg(windows)]
 const RUN_VALUE: &str = "LDRemote";
 
 /// Started by Windows at logon (Run key): stay quiet in the tray.
-#[cfg(windows)]
 const AUTOSTART_ARG: &str = "--autostart";
 
-#[cfg(windows)]
 fn settings_url_file() -> std::path::PathBuf {
     util::local_dir().join("settings.url")
 }
 
-#[cfg(not(windows))]
-fn main() {
-    headless::run();
-}
-
-#[cfg(windows)]
 fn main() {
     #[cfg(windows)]
     unsafe {
@@ -125,7 +96,6 @@ fn main() {
     run_tray(shared, hub, rt, settings.url);
 }
 
-#[cfg(windows)]
 fn run_tray(shared: Arc<Shared>, hub: Arc<hub::Hub>, rt: tokio::runtime::Runtime, settings_url: String) -> ! {
     let event_loop = EventLoopBuilder::new().build();
     let status_item = MenuItem::new("Đang khởi động…", false, None);
@@ -220,7 +190,6 @@ fn run_tray(shared: Arc<Shared>, hub: Arc<hub::Hub>, rt: tokio::runtime::Runtime
 }
 
 /// 32×32 tray icon drawn in code: a phone outline, green when connected, grey otherwise.
-#[cfg(windows)]
 fn make_icon(connected: bool) -> Icon {
     let (r, g, b) = if connected { (0x34, 0xd3, 0x99) } else { (0x8b, 0x93, 0xa5) };
     let size = 32usize;
@@ -243,7 +212,7 @@ fn make_icon(connected: bool) -> Icon {
     Icon::from_rgba(rgba, size as u32, size as u32).expect("icon")
 }
 
-pub(crate) fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
     let dir = util::local_dir().join("logs");
     let _ = std::fs::create_dir_all(&dir);
@@ -257,8 +226,8 @@ pub(crate) fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGua
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter = EnvFilter::try_from_env("LDR_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
     let registry = tracing_subscriber::registry().with(filter).with(fmt::layer().with_ansi(false).with_writer(writer));
-    if cfg!(debug_assertions) || cfg!(not(windows)) {
-        registry.with(fmt::layer().with_ansi(false).with_writer(std::io::stderr)).init();
+    if cfg!(debug_assertions) {
+        registry.with(fmt::layer().with_writer(std::io::stderr)).init();
     } else {
         registry.init();
     }
@@ -267,7 +236,7 @@ pub(crate) fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGua
 
 /// Logs every panic with its location, and appends it to logs/agent-crash.log right away (the async
 /// log writer may not get to flush if the process is going down).
-pub(crate) fn install_panic_hook() {
+fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current().name().unwrap_or("?").to_string();
@@ -283,7 +252,6 @@ pub(crate) fn install_panic_hook() {
     }));
 }
 
-#[cfg(windows)]
 fn single_instance() -> bool {
     // A separate config folder (LDR_CONFIG_DIR, used for testing) is a separate agent.
     if std::env::var_os("LDR_CONFIG_DIR").is_some() {
@@ -302,7 +270,6 @@ fn single_instance() -> bool {
     true
 }
 
-#[cfg(windows)]
 fn autostart_enabled() -> bool {
     winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(RUN_KEY)
@@ -310,7 +277,6 @@ fn autostart_enabled() -> bool {
         .is_ok()
 }
 
-#[cfg(windows)]
 fn set_autostart(on: bool) -> std::io::Result<()> {
     let (key, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
     if on {
@@ -325,7 +291,6 @@ fn set_autostart(on: bool) -> std::io::Result<()> {
 }
 
 /// Opens today's (newest) log file in Notepad; the folder if there is none yet.
-#[cfg(windows)]
 fn open_latest_log() {
     let dir = util::local_dir().join("logs");
     let newest = std::fs::read_dir(&dir).ok().and_then(|entries| {
@@ -346,7 +311,6 @@ fn open_latest_log() {
 }
 
 /// `ldremote --gpu-test <top hwnd> <render hwnd> <seconds> <out.h264> [WxH]`: runs the GPU pipeline alone.
-#[cfg(windows)]
 fn gpu_test() {
     let a: Vec<String> = std::env::args().collect();
     let (top, render, secs, out) = (a[2].parse().unwrap(), a[3].parse().unwrap(), a[4].parse::<u64>().unwrap(), a[5].clone());

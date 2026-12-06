@@ -30,14 +30,6 @@ pub struct Config {
     pub gpu_max_bit_rate: u32,
     /// Close LDPlayer's own ad popups (browser windows next to the instances) automatically.
     pub close_ld_popups: bool,
-    /// Linux (redroid backend): where instances keep their data, the image they run and the
-    /// display every new container starts with.
-    pub redroid_dir: String,
-    pub redroid_image: String,
-    pub redroid_width: u32,
-    pub redroid_height: u32,
-    pub redroid_dpi: u32,
-    pub redroid_fps: u32,
 }
 
 impl Default for Config {
@@ -55,13 +47,6 @@ impl Default for Config {
             video_source: "auto".into(),
             gpu_max_bit_rate: 20_000_000,
             close_ld_popups: true,
-            redroid_dir: "/var/lib/ldremote/redroid".into(),
-            // Android 11 draws with SwiftShader directly: about 45 % less CPU than 12+ (ANGLE).
-            redroid_image: "redroid/redroid:11.0.0-latest".into(),
-            redroid_width: 540,
-            redroid_height: 960,
-            redroid_dpi: 240,
-            redroid_fps: 30,
         }
     }
 }
@@ -82,10 +67,7 @@ impl Config {
             changed = true;
         }
         if cfg.name.trim().is_empty() {
-            cfg.name = std::env::var("COMPUTERNAME")
-                .ok()
-                .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
-                .unwrap_or_else(|| "PC".into());
+            cfg.name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
             changed = true;
         }
         if changed {

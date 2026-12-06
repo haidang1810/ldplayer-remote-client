@@ -257,7 +257,21 @@ async fn run(action: &str, msg: &Value, ld: &LdEnv) -> Result<Value> {
 /// Runs ldconsole from the LDPlayer folder. Its exit code is not a status (`add` returns the new
 /// index), so callers check the outcome themselves; the output is returned and logged.
 async fn console(ld: &LdEnv, args: &[&str], timeout: Duration) -> Result<String> {
-    ld.console().await?.run(args, timeout).await
+    let dir = ld.dir().await.ok_or_else(|| anyhow!("không tìm thấy thư mục LDPlayer"))?;
+    console_in(&dir, args, timeout).await
+}
+
+async fn console_in(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
+    let mut cmd = Command::new(dir.join("ldconsole.exe"));
+    cmd.args(args).current_dir(dir).kill_on_drop(true);
+    no_window(&mut cmd);
+    let out = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| anyhow!("ldconsole {} quá thời gian", args.first().unwrap_or(&"")))?
+        .context("chạy ldconsole")?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    tracing::info!("ldconsole {}: exit {:?} {}", args.join(" "), out.status.code(), text.chars().take(200).collect::<String>());
+    Ok(text)
 }
 
 async fn adb(ld: &LdEnv, serial: &str, args: &[&str], timeout: Duration) -> Result<String> {
@@ -448,11 +462,11 @@ async fn create(action: &str, msg: &Value, ld: &LdEnv) -> Result<Value> {
         instance(ld, from as u32).await?;
         args.extend(["--from".into(), from.to_string()]);
     }
-    let console = ld.console().await?;
+    let dir = ld.dir().await.ok_or_else(|| anyhow!("không tìm thấy thư mục LDPlayer"))?;
     // Copying a large instance can take minutes: let it finish in the background if need be.
     let task = tokio::spawn(async move {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        console.run(&refs, Duration::from_secs(1800)).await
+        console_in(&dir, &refs, Duration::from_secs(1800)).await
     });
     match tokio::time::timeout(REPLY_WITHIN, task).await {
         Ok(joined) => {
