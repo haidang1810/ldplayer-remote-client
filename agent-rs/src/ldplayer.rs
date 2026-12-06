@@ -89,6 +89,27 @@ pub fn serials_for_index(index: u32) -> [String; 2] {
     [format!("emulator-{}", 5554 + 2 * index), format!("127.0.0.1:{}", 5555 + 2 * index)]
 }
 
+/// Runs ldconsole from the LDPlayer folder. Its exit code is not a status (`add` returns the new
+/// index), so callers check the outcome themselves; the output is returned and logged.
+/// (The Linux backend has a Console of its own that runs the same commands with Docker.)
+#[derive(Clone)]
+pub struct Console(PathBuf);
+
+impl Console {
+    pub async fn run(&self, args: &[&str], timeout: Duration) -> Result<String> {
+        let mut cmd = Command::new(self.0.join("ldconsole.exe"));
+        cmd.args(args).current_dir(&self.0).kill_on_drop(true);
+        no_window(&mut cmd);
+        let out = tokio::time::timeout(timeout, cmd.output())
+            .await
+            .map_err(|_| anyhow!("ldconsole {} quá thời gian", args.first().unwrap_or(&"")))?
+            .context("chạy ldconsole")?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        tracing::info!("ldconsole {}: exit {:?} {}", args.join(" "), out.status.code(), text.chars().take(200).collect::<String>());
+        Ok(text)
+    }
+}
+
 pub struct LdEnv {
     configured: Option<PathBuf>,
     /// (found folder, when we last searched); async so concurrent callers wait for one search.
@@ -133,6 +154,10 @@ impl LdEnv {
 
     pub async fn ldconsole(&self) -> Option<PathBuf> {
         self.dir().await.map(|d| d.join("ldconsole.exe"))
+    }
+
+    pub async fn console(&self) -> Result<Console> {
+        self.dir().await.map(Console).ok_or_else(|| anyhow!("không tìm thấy thư mục LDPlayer"))
     }
 
     pub async fn instances(&self) -> Result<Vec<Instance>> {

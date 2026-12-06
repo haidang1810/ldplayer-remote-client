@@ -15,6 +15,8 @@ pub fn mono_ms() -> f64 {
 
 /// Child processes (adb, ldconsole, powershell) must never flash a console window.
 pub fn no_window(cmd: &mut tokio::process::Command) {
+    #[cfg(not(windows))]
+    let _ = cmd;
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 }
@@ -65,16 +67,25 @@ pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("LDR_CONFIG_DIR") {
         return PathBuf::from(dir);
     }
+    #[cfg(not(windows))]
+    return PathBuf::from("/etc/ldremote");
+    #[cfg(windows)]
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("LDRemote")
 }
 
 /// %LOCALAPPDATA%\LDRemote: logs and the extracted scrcpy-server.
 pub fn local_dir() -> PathBuf {
+    // Linux: /var/lib/ldremote (LDR_STATE_DIR overrides, e.g. for a second test agent).
+    #[cfg(not(windows))]
+    return std::env::var_os("LDR_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/var/lib/ldremote"));
+    #[cfg(windows)]
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("LDRemote")
 }
 
 /// Opens a URL or file with the default handler (browser, Notepad, Explorer).
 pub fn open(target: &str) {
+    #[cfg(not(windows))]
+    let _ = target; // headless: nothing to open
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
